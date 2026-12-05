@@ -12,6 +12,13 @@
   ],
   "headers": [
     {
+      "source": "/downloads/hotdog.apk",
+      "headers": [
+        { "key": "Content-Type", "value": "application/vnd.android.package-archive" },
+        { "key": "Content-Disposition", "value": "attachment; filename=\"hotdog.apk\"" }
+      ]
+    },
+    {
       "source": "/live.html",
       "headers": [
         { "key": "Content-Security-Policy", "value": "default-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'" },

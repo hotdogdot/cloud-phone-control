@@ -156,6 +156,7 @@ p, h1, h2, ol, ul { margin: 0; }
 .dot.offline { color: var(--text-muted); }
 .workspace { padding: 32px clamp(16px, 3vw, 42px); width: 100%; max-width: 1480px; margin-inline: auto; }
 .page-heading { display: flex; gap: 16px; justify-content: space-between; align-items: flex-end; margin-bottom: 24px; }
+.page-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 h1 { font-size: clamp(26px, 3vw, 36px); font-weight: 650; color: var(--header-primary); }
 .page-description { margin-top: 4px; font-size: 14px; color: var(--header-secondary); line-height: 1.6; }
 .device-pill { padding: 8px 12px; background: var(--background-floating); font-size: 12px; white-space: nowrap; }
@@ -354,6 +355,7 @@ code { color: var(--text-link); font-family: var(--font-mono); overflow-wrap: an
   .device-button > .dot { margin-right: 2px; }
   .workspace { padding: 19px 14px; }
   .page-heading { align-items: flex-start; flex-direction: column; gap: 9px; margin-bottom: 15px; }
+  .page-actions { justify-content: flex-start; }
   .dashboard { grid-template-columns: minmax(0, 1fr); }
   .viewport { min-height: 335px; padding-block: 15px; }
 }

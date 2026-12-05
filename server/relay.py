@@ -163,6 +163,7 @@ def app_for(viewer_key):
         web.get("/live.js", asset("live.js")),
         web.get("/live.css", asset("live.css")),
         web.get("/styles.css", asset("styles.css")),
+        web.get("/downloads/hotdog.apk", asset("downloads/hotdog.apk")),
         web.post("/api/pairing", new_code),
         web.get("/api/session", status),
         web.get("/api/frame", get_frame),
