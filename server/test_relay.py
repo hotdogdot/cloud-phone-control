@@ -18,15 +18,28 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.close()
 
-    async def pair(self):
+    async def pair(self, capabilities=None):
         response = await self.client.post("/api/pairing", headers=VIEWER)
         self.assertEqual(response.status, 200)
         code = (await response.json())["code"]
         payload = {"name": "Test Android", "code": code}
+        if capabilities is not None:
+            payload["capabilities"] = capabilities
         response = await self.client.post("/api/device/pair", json=payload)
         self.assertEqual(response.status, 200)
         token = (await response.json())["token"]
         return payload, {"Authorization": f"Bearer {token}", "Content-Type": "image/jpeg"}
+
+    async def sharing(self, capabilities):
+        _, device = await self.pair(capabilities)
+        sent = await self.client.post("/api/device/frame", headers=device, data=JPEG)
+        self.assertEqual(sent.status, 204)
+        response = await self.client.get("/api/session", headers=VIEWER)
+        return device, await response.json()
+
+    @staticmethod
+    def get_headers(device):
+        return {"Authorization": device["Authorization"]}
 
     async def test_frame_access_and_revocation(self):
         denied = await self.client.get("/api/session")
@@ -84,6 +97,84 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(large.status, 413)
         invalid = await self.client.post("/api/device/frame", headers=device, data=b"invalid")
         self.assertEqual(invalid.status, 400)
+
+    async def test_start_status_stop_round_trip_and_one_delivery_per_command(self):
+        device, current = await self.sharing({"termux": True})
+        path = f"/api/task?session={current['session']}"
+        for kind, program in (
+            ("program-start", "starting"), ("program-status", "running"), ("program-stop", "stopped"),
+        ):
+            issued = await self.client.post(path, headers=VIEWER, json={"kind": kind})
+            self.assertEqual(issued.status, 202)
+            duplicate = await self.client.post(path, headers=VIEWER, json={"kind": kind})
+            self.assertEqual(duplicate.status, 409)
+            delivered = await self.client.get("/api/device/task", headers=device)
+            task = await delivered.json()
+            self.assertEqual(task["kind"], kind)
+            self.assertEqual(task["id"], (await issued.json())["id"])
+            repeated = await self.client.get("/api/device/task", headers=device)
+            self.assertEqual(repeated.status, 204)
+            response = await self.client.post("/api/device/result", headers=self.get_headers(device),
+                json={"id": task["id"], "ok": True, "result": program, "program": program})
+            self.assertEqual(response.status, 204)
+            response = await self.client.get("/api/session", headers=VIEWER)
+            observed = await response.json()
+            self.assertEqual(observed["program"], program)
+            self.assertEqual(observed["task"]["status"], "done")
+
+    async def test_gestures_are_opt_in_and_require_current_geometry_and_frame(self):
+        device, current = await self.sharing({"control": False})
+        swipe = {"kind": "swipe", "sequence": current["sequence"], "imageWidth": 360, "imageHeight": 640,
+                 "x": 2500, "y": 7500, "toX": 2500, "toY": 2500}
+        path = f"/api/task?session={current['session']}"
+        denied = await self.client.post(path, headers=VIEWER, json=swipe)
+        self.assertEqual(denied.status, 403)
+        self.assertEqual((await self.client.delete("/api/device/session", headers=device)).status, 204)
+        device, current = await self.sharing({"control": True})
+        path = f"/api/task?session={current['session']}"
+        bad = await self.client.post(path, headers=VIEWER, json={**swipe, "toY": 20_000})
+        self.assertEqual(bad.status, 400)
+        bad = await self.client.post(path, headers=VIEWER, json={**swipe, "imageWidth": 0})
+        self.assertEqual(bad.status, 400)
+        stale = await self.client.post(path, headers=VIEWER, json={**swipe, "sequence": 0})
+        self.assertEqual(stale.status, 409)
+        ready = await self.client.post(path, headers=VIEWER, json=swipe)
+        self.assertEqual(ready.status, 202)
+        received = await self.client.get("/api/device/task", headers=device)
+        task = await received.json()
+        self.assertEqual(task["kind"], "swipe")
+        self.assertEqual(task["toY"], 2500)
+        self.assertEqual(task["imageHeight"], 640)
+
+    async def test_file_is_private_until_device_acknowledges_and_stops_on_end(self):
+        device, current = await self.sharing({"files": True})
+        endpoint = f"/api/file?session={current['session']}"
+        invalid = await self.client.post(endpoint, params={"name": "../bad.apk"}, headers=VIEWER, data=b"test")
+        self.assertEqual(invalid.status, 400)
+        raw = b"Android file\x00\xff"
+        uploaded = await self.client.post(endpoint, params={"name": "test-file.apk"}, headers=VIEWER, data=raw)
+        self.assertEqual(uploaded.status, 202)
+        issued = await uploaded.json()
+        file = f"/api/device/file?id={issued['id']}"
+        blocked = await self.client.get(file, headers=VIEWER)
+        self.assertEqual(blocked.status, 401)
+        delivered = await self.client.get("/api/device/task", headers=device)
+        task = await delivered.json()
+        self.assertEqual(task["name"], "test-file.apk")
+        self.assertEqual(task["size"], len(raw))
+        download = await self.client.get(file, headers=device)
+        self.assertEqual(await download.read(), raw)
+        saved = await self.client.post("/api/device/result", headers=self.get_headers(device), json={
+            "id": task["id"], "ok": True, "result": "test-file (1).apk",
+        })
+        self.assertEqual(saved.status, 204)
+        expired = await self.client.get(file, headers=device)
+        self.assertEqual(expired.status, 404)
+        status = await self.client.get("/api/session", headers=VIEWER)
+        self.assertEqual((await status.json())["task"]["result"], "test-file (1).apk")
+        await self.client.delete("/api/session", headers=VIEWER)
+        gone = await self.client.get("/api/device/task", headers=device)
+        self.assertEqual(gone.status, 401)
 
 
 if __name__ == "__main__":

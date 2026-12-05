@@ -9,12 +9,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.function.BooleanSupplier;
 
 final class RelayClient {
     private final String origin;
-    private String token;
+    private volatile String token;
 
     RelayClient(String origin) {
         this.origin = serverOrigin(origin);
@@ -54,10 +56,11 @@ final class RelayClient {
         }
     }
 
-    void pair(String name, String code) throws IOException, JSONException {
+    void pair(String name, String code, JSONObject capabilities) throws IOException, JSONException {
         HttpURLConnection connection = open("POST", "/api/device/pair");
         try {
-            JSONObject request = new JSONObject().put("name", name).put("code", code);
+            JSONObject request = new JSONObject().put("name", name).put("code", code)
+                .put("capabilities", capabilities);
             write(connection, "application/json", request.toString().getBytes(StandardCharsets.UTF_8));
             if (connection.getResponseCode() != 200) throw new IOException("Pairing rejected");
             try (InputStream stream = connection.getInputStream()) {
@@ -72,6 +75,59 @@ final class RelayClient {
                 if (!issued.matches("[A-Za-z0-9_-]{43}")) throw new IOException("Invalid session token");
                 token = issued;
             }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    JSONObject nextTask() throws IOException, JSONException {
+        HttpURLConnection connection = open("GET", "/api/device/task");
+        try {
+            int response = connection.getResponseCode();
+            if (response == 204) return null;
+            if (response != 200) throw new IOException("Unable to read commands");
+            try (InputStream stream = connection.getInputStream()) {
+                ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                transfer(stream, buffer, 2048, () -> false);
+                return new JSONObject(buffer.toString("UTF-8"));
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    void download(String id, int size, OutputStream output, BooleanSupplier stopped) throws IOException {
+        HttpURLConnection connection = open("GET",
+            "/api/device/file?id=" + URLEncoder.encode(id, "UTF-8"));
+        try {
+            if (connection.getResponseCode() != 200) throw new IOException("Unable to retrieve file");
+            try (InputStream stream = connection.getInputStream()) {
+                if (transfer(stream, output, size, stopped) != size) throw new IOException("Incomplete file");
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static int transfer(InputStream stream, OutputStream output, int limit,
+                                BooleanSupplier stopped) throws IOException {
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int count;
+        while ((count = stream.read(buffer)) != -1) {
+            if (stopped.getAsBoolean() || total + count > limit) throw new IOException("Transfer cancelled");
+            output.write(buffer, 0, count);
+            total += count;
+        }
+        return total;
+    }
+
+    void report(JSONObject result) throws IOException {
+        HttpURLConnection connection = open("POST", "/api/device/result");
+        try {
+            write(connection, "application/json", result.toString().getBytes(StandardCharsets.UTF_8));
+            int response = connection.getResponseCode();
+            if (response != 204 && response != 409) throw new IOException("Result rejected");
         } finally {
             connection.disconnect();
         }

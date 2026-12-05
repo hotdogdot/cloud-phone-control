@@ -26,8 +26,11 @@ import android.view.Display;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import org.json.JSONException;
+import org.json.JSONObject;
 
 public final class ScreenShareService extends Service {
     private static final String STOP = "dev.hotdog.screenshare.STOP";
@@ -47,6 +50,9 @@ public final class ScreenShareService extends Service {
     private ImageReader reader;
     private long lastFrame;
     private byte[] latestJpeg;
+    private ExecutorService commands;
+    private DeviceActions actions;
+    private boolean busy;
 
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
         @Override public void onStop() {
@@ -97,7 +103,8 @@ public final class ScreenShareService extends Service {
         thread.start();
         worker = new Handler(thread.getLooper());
         worker.post(() -> connect(intent.getStringExtra("server"), intent.getStringExtra("name"),
-            intent.getStringExtra("code"), consent));
+            intent.getStringExtra("code"), consent, intent.getBooleanExtra("control", false),
+            intent.getBooleanExtra("termux", false), intent.getBooleanExtra("files", false)));
         return START_NOT_STICKY;
     }
 
@@ -120,16 +127,22 @@ public final class ScreenShareService extends Service {
             .build();
     }
 
-    private void connect(String server, String name, String code, Intent consent) {
+    private void connect(String server, String name, String code, Intent consent,
+                         boolean control, boolean termux, boolean files) {
         if (stopping) return;
         try {
             relay = new RelayClient(server);
-            relay.pair(name, code);
+            JSONObject capabilities = new JSONObject().put("control", control).put("termux", termux).put("files", files);
+            relay.pair(name, code, capabilities);
         } catch (IOException | JSONException | RuntimeException error) {
             end("จับคู่ไม่ได้ ตรวจที่อยู่เซิร์ฟเวอร์และรหัส");
             return;
         }
         if (stopping) return;
+        if (control || termux || files) {
+            commands = Executors.newSingleThreadExecutor();
+            actions = new DeviceActions(this, relay, control, termux, files);
+        }
         try {
             MediaProjectionManager manager = getSystemService(MediaProjectionManager.class);
             projection = manager.getMediaProjection(Activity.RESULT_OK, consent);
@@ -200,11 +213,28 @@ public final class ScreenShareService extends Service {
                     return;
                 }
                 if (!stopping) status = "กำลังแชร์จอให้เว็บที่จับคู่";
+                if (!stopping && !busy && commands != null) dispatchTask();
             }
             worker.postDelayed(this::publish, FRAME_INTERVAL_MS);
-        } catch (IOException error) {
+        } catch (IOException | JSONException error) {
             end("การเชื่อมต่อขาด กรุณาจับคู่ใหม่");
         }
+    }
+
+    private void dispatchTask() throws IOException, JSONException {
+        JSONObject task = relay.nextTask();
+        if (task == null || stopping) return;
+        busy = true;
+        commands.execute(() -> {
+            try {
+                JSONObject result = actions.execute(task, () -> stopping);
+                if (!stopping) relay.report(result);
+            } catch (IOException | JSONException error) {
+                worker.post(() -> end("ส่งผลคำสั่งไม่ได้ กรุณาจับคู่ใหม่"));
+            } finally {
+                worker.post(() -> busy = false);
+            }
+        });
     }
 
     private static byte[] encode(Image image) {
@@ -267,6 +297,7 @@ public final class ScreenShareService extends Service {
             }
             if (relay != null) relay.stop();
         } finally {
+            if (commands != null) commands.shutdownNow();
             active = false;
             thread.quitSafely();
         }

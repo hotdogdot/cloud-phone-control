@@ -23,3 +23,13 @@
   font-family: var(--font-mono);
   overflow-wrap: anywhere;
 }
+.live-tools { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-top: 16px; }
+.live-tools .actions { margin: 0; flex-wrap: wrap; }
+.control-permission { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }
+.control-permission input { accent-color: var(--brand-500); }
+.screen-toolbar .panel-note { margin: 0; }
+.live-viewport img.controllable { cursor: crosshair; touch-action: none; user-select: none; }
+#live-file { display: block; width: 100%; margin: 8px 0 12px; color: var(--text-normal); }
+@media (max-width: 760px) {
+  .live-tools { grid-template-columns: 1fr; }
+}

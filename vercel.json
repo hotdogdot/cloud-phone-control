@@ -6,8 +6,13 @@
     { "source": "/api/pairing", "destination": "/api/relay?route=pairing" },
     { "source": "/api/session", "destination": "/api/relay?route=session" },
     { "source": "/api/frame", "destination": "/api/relay?route=frame" },
+    { "source": "/api/task", "destination": "/api/relay?route=task" },
+    { "source": "/api/file", "destination": "/api/relay?route=file" },
     { "source": "/api/device/pair", "destination": "/api/relay?route=device-pair" },
     { "source": "/api/device/frame", "destination": "/api/relay?route=device-frame" },
+    { "source": "/api/device/task", "destination": "/api/relay?route=device-task" },
+    { "source": "/api/device/file", "destination": "/api/relay?route=device-file" },
+    { "source": "/api/device/result", "destination": "/api/relay?route=device-result" },
     { "source": "/api/device/session", "destination": "/api/relay?route=device-session" }
   ],
   "headers": [

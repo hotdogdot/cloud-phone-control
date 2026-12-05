@@ -35,7 +35,8 @@ try {
     Invoke-BuildStep (Join-Path $tools "d8.bat") (@("--min-api", "28", "--lib", $android, "--output", $work) + $bytecode)
     Invoke-BuildStep (Join-Path $tools "aapt.exe") @(
         "package", "-f", "-M", (Join-Path $PSScriptRoot "AndroidManifest.xml"),
-        "-S", (Join-Path $PSScriptRoot "res"), "-I", $android, "-F", $unsigned
+        "-S", (Join-Path $PSScriptRoot "res"), "-A", (Join-Path $PSScriptRoot "assets"),
+        "-I", $android, "-F", $unsigned
     )
     Push-Location $work
     try { Invoke-BuildStep (Join-Path $tools "aapt.exe") @("add", $unsigned, "classes.dex") }

@@ -1,9 +1,14 @@
 const routes = new Map([
   ["pairing", { path: "/api/pairing", methods: ["POST"] }],
   ["session", { path: "/api/session", methods: ["GET", "DELETE"] }],
-  ["frame", { path: "/api/frame", methods: ["GET"] }],
+  ["frame", { path: "/api/frame", methods: ["GET"], query: ["session"] }],
+  ["task", { path: "/api/task", methods: ["POST"], limit: 2048, query: ["session"] }],
+  ["file", { path: "/api/file", methods: ["POST"], limit: 4 * 1024 * 1024, query: ["session", "name"] }],
   ["device-pair", { path: "/api/device/pair", methods: ["POST"], limit: 2048 }],
   ["device-frame", { path: "/api/device/frame", methods: ["POST"], limit: 384 * 1024 }],
+  ["device-task", { path: "/api/device/task", methods: ["GET"] }],
+  ["device-file", { path: "/api/device/file", methods: ["GET"], query: ["id"] }],
+  ["device-result", { path: "/api/device/result", methods: ["POST"], limit: 2048 }],
   ["device-session", { path: "/api/device/session", methods: ["DELETE"] }],
 ]);
 
@@ -38,8 +43,10 @@ export default {
     } catch {
       return failure("relay_not_configured", 503);
     }
-    const session = incoming.searchParams.get("session");
-    if (route.path === "/api/frame" && session) upstream.searchParams.set("session", session);
+    for (const name of route.query || []) {
+      const value = incoming.searchParams.get(name);
+      if (value !== null) upstream.searchParams.set(name, value);
+    }
 
     let body;
     try {
