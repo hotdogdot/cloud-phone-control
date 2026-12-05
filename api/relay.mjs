@@ -1,0 +1,72 @@
+const routes = new Map([
+  ["pairing", { path: "/api/pairing", methods: ["POST"] }],
+  ["session", { path: "/api/session", methods: ["GET", "DELETE"] }],
+  ["frame", { path: "/api/frame", methods: ["GET"] }],
+  ["device-pair", { path: "/api/device/pair", methods: ["POST"], limit: 2048 }],
+  ["device-frame", { path: "/api/device/frame", methods: ["POST"], limit: 384 * 1024 }],
+  ["device-session", { path: "/api/device/session", methods: ["DELETE"] }],
+]);
+
+const responseHeaders = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+};
+
+function failure(code, status) {
+  return Response.json({ error: code }, { status, headers: responseHeaders });
+}
+
+function relayOrigin(value) {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("An HTTPS origin is required");
+  }
+  return url.origin;
+}
+
+export default {
+  async fetch(request) {
+    const incoming = new URL(request.url);
+    const route = routes.get(incoming.searchParams.get("route"));
+    if (!route) return failure("not_found", 404);
+    if (!route.methods.includes(request.method)) return failure("method_not_allowed", 405);
+
+    let upstream;
+    try {
+      upstream = new URL(route.path, relayOrigin(process.env.HOTDOG_RELAY_ORIGIN));
+    } catch {
+      return failure("relay_not_configured", 503);
+    }
+    const session = incoming.searchParams.get("session");
+    if (route.path === "/api/frame" && session) upstream.searchParams.set("session", session);
+
+    let body;
+    try {
+      if (route.limit) {
+        if (Number(request.headers.get("content-length")) > route.limit) {
+          return failure("body_too_large", 413);
+        }
+        body = await request.arrayBuffer();
+        if (body.byteLength > route.limit) return failure("body_too_large", 413);
+      }
+      const headers = new Headers();
+      for (const name of ["authorization", "content-type"]) {
+        const value = request.headers.get(name);
+        if (value) headers.set(name, value);
+      }
+      const result = await fetch(upstream, {
+        method: request.method, headers, body, redirect: "error",
+        signal: AbortSignal.timeout(6500),
+      });
+      const outgoing = new Headers(responseHeaders);
+      for (const name of ["content-type", "x-frame-sequence"]) {
+        const value = result.headers.get(name);
+        if (value) outgoing.set(name, value);
+      }
+      return new Response(result.body, { status: result.status, headers: outgoing });
+    } catch {
+      return failure("relay_unreachable", 502);
+    }
+  },
+};

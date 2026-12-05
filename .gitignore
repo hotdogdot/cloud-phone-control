@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+.vercel/
+.env
+.env.*
+*.pem
+*.key
+*.keystore
+*.jks

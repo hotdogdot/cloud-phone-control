@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#131b27">
+  <title>hotdog. — ดูจอ Android</title>
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/live.css">
+  <script src="/live.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">hotdog<span class="brand-dot">.</span></div>
+    <span class="workspace-label"><span class="workspace-divider"></span> Cloud workspace</span>
+  </header>
+  <main class="workspace live-workspace">
+    <header class="page-heading">
+      <div><h1>ดูจอ Android</h1><p class="page-description">จับคู่กับแอป hotdog. บนเครื่องที่ต้องการแชร์</p></div>
+    </header>
+    <div class="dashboard">
+      <section class="panel" aria-labelledby="live-title">
+        <div class="panel-header">
+          <div class="panel-heading"><h2 id="live-title">จอเครื่อง</h2><p id="device-name">ยังไม่มีเครื่องที่เชื่อมต่อ</p></div>
+          <span class="status-pill" id="stream-state" role="status">รอเชื่อมต่อ</span>
+        </div>
+        <div class="viewport live-viewport">
+          <img id="frame" alt="ภาพจอ Android ที่เจ้าของเครื่องอนุญาตให้แชร์" hidden>
+          <p class="screen-idle" id="frame-empty">ภาพจอจะปรากฏหลังอนุญาตแชร์บน Android</p>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="pair-title">
+        <div class="panel-header">
+          <div class="panel-heading"><h2 id="pair-title">จับคู่เครื่อง</h2><p>รหัสใช้ได้ครั้งเดียว</p></div>
+        </div>
+        <div class="panel-body">
+          <form id="pair-form" autocomplete="off">
+            <label for="viewer-key" class="field-label">Viewer key จากหน้าต่างเซิร์ฟเวอร์</label>
+            <input class="viewer-key" type="password" id="viewer-key" required>
+            <div class="actions">
+              <button type="submit" id="pair-button" class="button button-primary">สร้างรหัส</button>
+              <button type="button" id="stop-button" class="button button-stop" disabled>ยุติการแชร์</button>
+            </div>
+          </form>
+          <div id="pair-details" hidden>
+            <p class="panel-note">บนแอป Android ใช้ที่อยู่ <code id="server-address"></code> และรหัสนี้</p>
+            <output id="pair-code" class="pair-code"></output>
+          </div>
+          <p id="pair-note" class="panel-note" role="status">แอปต้องได้รับอนุญาตให้แชร์จาก Android ก่อนส่งภาพ</p>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
