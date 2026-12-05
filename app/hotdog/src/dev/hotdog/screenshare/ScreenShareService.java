@@ -49,6 +49,7 @@ public final class ScreenShareService extends Service {
     private VirtualDisplay virtualDisplay;
     private ImageReader reader;
     private long lastFrame;
+    private long lastRelayFrame;
     private byte[] latestJpeg;
     private ExecutorService commands;
     private DeviceActions actions;
@@ -132,8 +133,10 @@ public final class ScreenShareService extends Service {
         if (stopping) return;
         try {
             relay = new RelayClient(server);
-            JSONObject capabilities = new JSONObject().put("control", control).put("termux", termux).put("files", files);
+            JSONObject capabilities = new JSONObject().put("control", control).put("termux", termux)
+                .put("files", files).put("largeFiles", true);
             relay.pair(name, code, capabilities);
+            lastRelayFrame = SystemClock.elapsedRealtime();
         } catch (IOException | JSONException | RuntimeException error) {
             end("จับคู่ไม่ได้ ตรวจที่อยู่เซิร์ฟเวอร์และรหัส");
             return;
@@ -212,11 +215,18 @@ public final class ScreenShareService extends Service {
                     end("เซิร์ฟเวอร์ยุติหรือไม่รับการแชร์ กรุณาจับคู่ใหม่");
                     return;
                 }
+                lastRelayFrame = SystemClock.elapsedRealtime();
                 if (!stopping) status = "กำลังแชร์จอให้เว็บที่จับคู่";
                 if (!stopping && !busy && commands != null) dispatchTask();
             }
             worker.postDelayed(this::publish, FRAME_INTERVAL_MS);
-        } catch (IOException | JSONException error) {
+        } catch (IOException error) {
+            if (SystemClock.elapsedRealtime() - lastRelayFrame < 20_000 && !stopping) {
+                worker.postDelayed(this::publish, 1_000);
+                return;
+            }
+            end("การเชื่อมต่อขาด กรุณาจับคู่ใหม่");
+        } catch (JSONException error) {
             end("การเชื่อมต่อขาด กรุณาจับคู่ใหม่");
         }
     }

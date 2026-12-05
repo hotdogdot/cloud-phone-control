@@ -13,6 +13,7 @@
     { "source": "/api/frame", "destination": "/api/relay?route=frame" },
     { "source": "/api/task", "destination": "/api/relay?route=task" },
     { "source": "/api/file", "destination": "/api/relay?route=file" },
+    { "source": "/api/upload", "destination": "/api/relay?route=upload" },
     { "source": "/api/device/pair", "destination": "/api/relay?route=device-pair" },
     { "source": "/api/device/frame", "destination": "/api/relay?route=device-frame" },
     { "source": "/api/device/task", "destination": "/api/relay?route=device-task" },

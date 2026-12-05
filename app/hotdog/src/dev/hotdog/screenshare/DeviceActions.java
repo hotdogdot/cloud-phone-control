@@ -25,7 +25,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 final class DeviceActions {
-    private static final int MAX_FILE = 4 * 1024 * 1024;
+    private static final int MAX_FILE = 500 * 1024 * 1024;
     private final Context context;
     private final RelayClient relay;
     private final TermuxBridge termux;
@@ -132,21 +132,22 @@ final class DeviceActions {
         return true;
     }
 
-    private String save(JSONObject task, BooleanSupplier stopped) throws JSONException, IOException {
+    private String save(JSONObject task, BooleanSupplier stopped) throws JSONException, IOException, InterruptedException {
         String id = task.getString("id");
         String name = task.getString("name");
         int size = task.getInt("size");
+        int chunkSize = task.optInt("chunkSize", 0);
         if (size < 1 || size > MAX_FILE || name.isEmpty() || ".".equals(name) || "..".equals(name)
             || name.matches("(?s).*[\\\\/:*?\"<>|\\p{Cntrl}].*")) {
             throw new IOException("Invalid file");
         }
-        if (Build.VERSION.SDK_INT >= 29) return saveScoped(id, name, size, stopped);
+        if (Build.VERSION.SDK_INT >= 29) return saveScoped(id, name, size, chunkSize, stopped);
         File folder = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "hotdog");
         if (!folder.isDirectory() && !folder.mkdirs()) throw new IOException("Storage unavailable");
         File temporary = File.createTempFile(".hotdog-", ".part", folder);
         try {
             try (OutputStream output = new FileOutputStream(temporary)) {
-                relay.download(id, size, output, stopped);
+                relay.download(id, size, chunkSize, output, stopped);
             }
             if (stopped.getAsBoolean()) throw new IOException("Cancelled");
             for (int copy = 0; copy < 100; copy++) {
@@ -164,7 +165,8 @@ final class DeviceActions {
         }
     }
 
-    private String saveScoped(String id, String name, int size, BooleanSupplier stopped) throws IOException {
+    private String saveScoped(String id, String name, int size, int chunkSize, BooleanSupplier stopped)
+            throws IOException, InterruptedException {
         ContentResolver resolver = context.getContentResolver();
         ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
@@ -177,7 +179,7 @@ final class DeviceActions {
         try {
             try (OutputStream output = resolver.openOutputStream(uri)) {
                 if (output == null) throw new IOException("Storage unavailable");
-                relay.download(id, size, output, stopped);
+                relay.download(id, size, chunkSize, output, stopped);
             }
             if (stopped.getAsBoolean()) throw new IOException("Cancelled");
             values.clear();

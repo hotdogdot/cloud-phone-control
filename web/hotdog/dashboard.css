@@ -253,6 +253,9 @@ code { font: .9em var(--mono); color: var(--accent); overflow-wrap: anywhere; }
 .drop-zone.drag-over { border-color: var(--accent); background-color: var(--control); }
 .drop-zone .button { min-height: 36px; }
 .send-file { width: 100%; margin-top: 12px; }
+.file-progress { display: grid; gap: 8px; margin-top: 12px; }
+.file-progress progress { width: 100%; height: 8px; accent-color: var(--accent); }
+.file-progress .button { justify-self: start; }
 
 @media (max-width: 860px) {
   .dashboard { grid-template-columns: 1fr; gap: 16px; }

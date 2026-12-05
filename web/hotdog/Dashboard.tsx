@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import type { FormEvent, PointerEvent } from "react";
-import { MAX_FILE_SIZE, useRelay } from "./relay";
+import { useRelay } from "./relay";
+import { FILE_CHUNK_SIZE } from "./upload";
 
 const symbols = {
   terminal: "M4 5h16v14H4z M8 9l3 3-3 3 M13 15h3",
@@ -228,13 +229,18 @@ function Upload({ relay }: { relay: Relay }) {
   const [dragOver, setDragOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const disabled = relay.busy || !relay.canUse("files");
+  const limitMB = relay.fileLimit / (1024 * 1024);
+  const transfer = relay.transfer;
+  const uploading = transfer && transfer.received < transfer.size;
+  const transferred = transfer && (uploading ? transfer.received : transfer.delivered);
+  const phase = uploading ? "อัปโหลดไปยังเซิร์ฟเวอร์" : "ส่งเข้า Android";
 
   function choose(files: FileList | null) {
     if (!files?.length) return;
     const selected = files[0];
-    if (files.length !== 1 || selected.size < 1 || selected.size > MAX_FILE_SIZE) {
+    if (files.length !== 1 || selected.size < 1 || selected.size > relay.fileLimit) {
       setFile(null);
-      setError("เลือกไฟล์ทีละหนึ่งไฟล์ ขนาดมากกว่า 0 และไม่เกิน 4 MB");
+      setError(`เลือกไฟล์ทีละหนึ่งไฟล์ ขนาดมากกว่า 0 และไม่เกิน ${limitMB} MB`);
       return;
     }
     setError("");
@@ -253,7 +259,10 @@ function Upload({ relay }: { relay: Relay }) {
     <section className="panel" aria-labelledby="files-title">
       <div className="panel-heading"><Icon name="upload" /><h2 id="files-title">ส่งไฟล์เข้าเครื่อง</h2></div>
       <form className="panel-body" onSubmit={send}>
-        <p className="destination"><code>Download/hotdog/</code><span>สูงสุด 4 MB</span></p>
+        <p className="destination"><code>Download/hotdog/</code><span>สูงสุด {limitMB} MB</span></p>
+        {relay.canUse("files") && relay.fileLimit === FILE_CHUNK_SIZE && (
+          <p className="note">อัปเดต APK เป็น 0.3 เพื่อส่งไฟล์ได้ถึง 500 MB</p>
+        )}
         <div className={`drop-zone${dragOver && !disabled ? " drag-over" : ""}`}
           onDragOver={(event) => { event.preventDefault(); if (!disabled) setDragOver(true); }}
           onDragLeave={() => setDragOver(false)}
@@ -269,6 +278,18 @@ function Upload({ relay }: { relay: Relay }) {
         <button type="submit" className="button send-file" disabled={!file || disabled}>
           <Icon name="upload" /> ส่งไฟล์
         </button>
+        {transfer && transferred !== undefined && (
+          <div className="file-progress">
+            <div className="destination">
+              <label htmlFor="transfer-progress">{phase}</label>
+              <span>{Math.floor(transferred / transfer.size * 100)}%</span>
+            </div>
+            <progress id="transfer-progress" max={transfer.size} value={transferred} />
+            {relay.canCancelUpload && (
+              <button type="button" className="button" onClick={relay.cancelUpload}>ยกเลิกอัปโหลด</button>
+            )}
+          </div>
+        )}
       </form>
     </section>
   );

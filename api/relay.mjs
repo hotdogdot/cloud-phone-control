@@ -5,10 +5,12 @@ const routes = new Map([
   ["frame", { path: "/api/frame", methods: ["GET"], query: ["session"] }],
   ["task", { path: "/api/task", methods: ["POST"], limit: 2048, query: ["session"] }],
   ["file", { path: "/api/file", methods: ["POST"], limit: 4 * 1024 * 1024, query: ["session", "name"] }],
+  ["upload", { path: "/api/upload", methods: ["POST", "PUT", "DELETE"], limit: 2048,
+    putLimit: 4 * 1024 * 1024, timeout: 25_000, query: ["session", "id", "offset"] }],
   ["device-pair", { path: "/api/device/pair", methods: ["POST"], limit: 2048 }],
   ["device-frame", { path: "/api/device/frame", methods: ["POST"], limit: 384 * 1024 }],
   ["device-task", { path: "/api/device/task", methods: ["GET"] }],
-  ["device-file", { path: "/api/device/file", methods: ["GET"], query: ["id"] }],
+  ["device-file", { path: "/api/device/file", methods: ["GET"], timeout: 25_000, query: ["id", "offset"] }],
   ["device-result", { path: "/api/device/result", methods: ["POST"], limit: 2048 }],
   ["device-session", { path: "/api/device/session", methods: ["DELETE"] }],
 ]);
@@ -51,12 +53,13 @@ export default {
 
     let body;
     try {
-      if (route.limit) {
-        if (Number(request.headers.get("content-length")) > route.limit) {
+      const limit = request.method === "PUT" ? route.putLimit : route.limit;
+      if (limit) {
+        if (Number(request.headers.get("content-length")) > limit) {
           return failure("body_too_large", 413);
         }
         body = await request.arrayBuffer();
-        if (body.byteLength > route.limit) return failure("body_too_large", 413);
+        if (body.byteLength > limit) return failure("body_too_large", 413);
       }
       const headers = new Headers();
       for (const name of ["authorization", "content-type"]) {
@@ -65,10 +68,10 @@ export default {
       }
       const result = await fetch(upstream, {
         method: request.method, headers, body, redirect: "error",
-        signal: AbortSignal.timeout(6500),
+        signal: AbortSignal.timeout(route.timeout ?? 6500),
       });
       const outgoing = new Headers(responseHeaders);
-      for (const name of ["content-type", "x-frame-sequence"]) {
+      for (const name of ["content-type", "x-frame-sequence", "x-chunk-sha256"]) {
         const value = result.headers.get(name);
         if (value) outgoing.set(name, value);
       }

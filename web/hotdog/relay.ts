@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { FILE_CHUNK_SIZE, MAX_LARGE_FILE_SIZE, readReply, RelayError, uploadInChunks } from "./upload";
+import type { FileTransfer } from "./upload";
 
 type Phase = "connected" | "sharing" | "stale";
-type Capability = "control" | "termux" | "files";
+type Capability = "control" | "termux" | "files" | "largeFiles";
 export type ProgramCommand = "program-status" | "program-start" | "program-stop";
 export type Gesture = {
   kind: "tap" | "swipe";
@@ -16,8 +18,9 @@ export type Gesture = {
 type Task = {
   id: string;
   kind: ProgramCommand | Gesture["kind"] | "save-file";
-  status: "queued" | "working" | "done" | "failed";
+  status: "uploading" | "queued" | "working" | "done" | "failed";
   result: string;
+  transfer?: FileTransfer;
 };
 type Session = {
   status: Phase;
@@ -33,7 +36,6 @@ type Frame = { url: string; session: string; sequence: number };
 type Pairing = { id: string; code: string; expires_in: number };
 type DeviceRequest = "command" | "stop";
 
-export const MAX_FILE_SIZE = 4 * 1024 * 1024;
 const initialNotice = "แอปต้องได้รับอนุญาตให้แชร์จาก Android ก่อนส่งภาพ";
 const noAction = "จับคู่และให้สิทธิ์จากแอป Android ก่อนสั่งงาน";
 const programLabels: Readonly<Record<string, string>> = {
@@ -47,12 +49,14 @@ const failures: Readonly<Record<string, string>> = {
   root_unavailable: "Android แตะหรือปัดไม่ได้ ตรวจสิทธิ์ root",
   screen_changed: "ขนาดจอเปลี่ยน ให้รอภาพใหม่แล้วลองอีกครั้ง",
   not_approved: "คำสั่งนี้ไม่ได้รับอนุญาตบน Android",
+  cancelled: "ยกเลิกการอัปโหลดแล้ว",
+  relay_storage_failed: "เซิร์ฟเวอร์บันทึกไฟล์ไม่ได้",
 };
 
-function request(key: string, path: string, { headers, signal, ...options }: RequestInit = {}) {
+function request(key: string, path: string, { headers, signal, ...options }: RequestInit = {}, timeoutMs = 12_000) {
   const outgoing = new Headers(headers);
   outgoing.set("Authorization", `Bearer ${key}`);
-  const timeout = AbortSignal.timeout(12_000);
+  const timeout = AbortSignal.timeout(timeoutMs);
   return fetch(path, {
     ...options, headers: outgoing, cache: "no-store",
     signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
@@ -60,12 +64,13 @@ function request(key: string, path: string, { headers, signal, ...options }: Req
 }
 
 function taskIsPending(task: Task | null) {
-  return task?.status === "queued" || task?.status === "working";
+  return task?.status === "uploading" || task?.status === "queued" || task?.status === "working";
 }
 
 function describeTask(task: Task | null) {
   if (!task) return noAction;
   if (taskIsPending(task)) {
+    if (task.status === "uploading") return "กำลังอัปโหลดไฟล์";
     return task.kind === "save-file" ? "ส่งขึ้นเซิร์ฟเวอร์แล้ว รอ Android บันทึก" : "รอผลจาก Android";
   }
   if (task.status === "failed") return failures[task.result] ?? "Android ดำเนินการไม่สำเร็จ";
@@ -85,6 +90,8 @@ export function useRelay() {
   const [operation, setOperation] = useState<"connect" | "pair" | "cancel" | null>(null);
   const [deviceRequests, setDeviceRequests] = useState(new Map<string, DeviceRequest>());
   const inFlight = useRef(new Map<string, DeviceRequest>());
+  const uploads = useRef(new Map<string, AbortController>());
+  const [uploadProgress, setUploadProgress] = useState<Record<string, FileTransfer>>({});
   const sessionRevision = useRef(0);
   const taskRevision = useRef(0);
   const [unreachable, setUnreachable] = useState(false);
@@ -287,33 +294,57 @@ export function useRelay() {
     Boolean(visibleFrame && deviceRequest !== "stop" && session?.capabilities[capability]);
   const task = session?.task ?? null;
   const busy = Boolean(deviceRequest) || taskIsPending(task);
+  const localTransfer = session && uploadProgress[session.session];
+  const fileLimit = session && !session.capabilities.largeFiles ? FILE_CHUNK_SIZE : MAX_LARGE_FILE_SIZE;
 
-  async function submit(path: "/api/task" | "/api/file", body: string | File, contentType: string) {
+  async function submit(post: (session: string) => Promise<Task>) {
     if (!session || !visibleFrame || busy || !beginDeviceRequest(session.session, "command")) return false;
     const id = session.session;
-    const params = new URLSearchParams({ session: id });
-    if (typeof body !== "string") params.set("name", body.name);
     try {
-      const response = await request(viewerKey, `${path}?${params}`, {
-        method: "POST", body, headers: { "Content-Type": contentType },
-      });
-      if (!response.ok) {
-        reportError(id, response.status === 409 ? "สถานะเปลี่ยนหรือเครื่องกำลังรับคำสั่ง ลองอีกครั้ง"
-          : response.status === 403 ? "ยังไม่ได้อนุญาตคำสั่งนี้บน Android"
-          : response.status === 413 ? "ไฟล์ใหญ่เกิน 4 MB"
-          : "ส่งคำสั่งไม่สำเร็จ");
-        return false;
-      }
-      const accepted: Task = await response.json();
+      const accepted = await post(id);
       taskRevision.current++;
       setSessions((current) => current.map((item) => item.session === id ? { ...item, task: accepted } : item));
       return true;
-    } catch {
-      reportError(id, "ติดต่อเซิร์ฟเวอร์ไม่ได้");
+    } catch (error) {
+      const status = error instanceof RelayError ? error.status : null;
+      reportError(id, status === 409 ? "สถานะเปลี่ยนหรือเครื่องกำลังรับคำสั่ง ลองอีกครั้ง"
+        : status === 403 ? "Android ยังไม่อนุญาต หรือแอปต้องอัปเดต"
+        : status === 413 ? `ไฟล์ใหญ่เกิน ${fileLimit / (1024 * 1024)} MB`
+        : status === 507 ? "พื้นที่เก็บไฟล์ชั่วคราวบนเซิร์ฟเวอร์ไม่พอ"
+        : status === 400 ? "ชื่อไฟล์หรือข้อมูลคำสั่งไม่ถูกต้อง"
+        : error instanceof DOMException && error.name === "AbortError" ? "ยกเลิกการอัปโหลดแล้ว"
+        : "ส่งไม่สำเร็จ ตรวจการเชื่อมต่อแล้วลองอีกครั้ง");
       return false;
     } finally {
       finishDeviceRequest(id);
     }
+  }
+
+  function sendFile(file: File) {
+    return submit(async (id) => {
+      if (!session?.capabilities.largeFiles) {
+        const params = new URLSearchParams({ session: id, name: file.name });
+        return readReply<Task>(await request(viewerKey, `/api/file?${params}`, {
+          method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" },
+        }));
+      }
+      const controller = new AbortController();
+      uploads.current.set(id, controller);
+      setUploadProgress((current) => ({ ...current, [id]: { size: file.size, received: 0, delivered: 0 } }));
+      try {
+        return await uploadInChunks<Task>(file, id,
+          (path, options) => request(viewerKey, path, options, options.method === "PUT" ? 35_000 : 12_000),
+          (progress) => setUploadProgress((current) => ({ ...current, [id]: progress })),
+          controller.signal);
+      } finally {
+        uploads.current.delete(id);
+        setUploadProgress((current) => {
+          const next = { ...current };
+          delete next[id];
+          return next;
+        });
+      }
+    });
   }
 
   return {
@@ -323,11 +354,17 @@ export function useRelay() {
     pairNotice: unreachable ? "ติดต่อเซิร์ฟเวอร์ไม่ได้ กำลังลองใหม่" : pairNotice,
     program: !unreachable && session?.status === "sharing" ? session.program : "unknown",
     programLabels,
+    fileLimit,
+    transfer: localTransfer || (taskIsPending(task) ? task?.transfer : undefined),
+    canCancelUpload: Boolean(session && uploads.current.has(session.session)),
     actionNotice: (session && actionErrors[session.session])
       || (deviceRequest === "command" ? "กำลังส่งไปยังเซิร์ฟเวอร์" : describeTask(task)),
     connect, createPairing, cancelPairing, stopSharing,
     sendCommand: (command: { kind: ProgramCommand } | Gesture) =>
-      submit("/api/task", JSON.stringify(command), "application/json"),
-    sendFile: (file: File) => submit("/api/file", file, "application/octet-stream"),
+      submit(async (id) => readReply<Task>(await request(viewerKey, `/api/task?${new URLSearchParams({ session: id })}`, {
+        method: "POST", body: JSON.stringify(command), headers: { "Content-Type": "application/json" },
+      }))),
+    sendFile,
+    cancelUpload: () => { if (session) uploads.current.get(session.session)?.abort(); },
   };
 }

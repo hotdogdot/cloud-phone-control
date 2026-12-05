@@ -1,14 +1,20 @@
 """Relay for consent-based Android screen sharing and device commands."""
 
 import argparse
+import asyncio
+import base64
+import hashlib
 import ipaddress
 import os
 import re
 import secrets
+import shutil
 import ssl
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import BinaryIO
 
 from aiohttp import web
 
@@ -17,6 +23,10 @@ WEB_DIR = Path(__file__).resolve().parents[1] / "web" / "hotdog"
 DASHBOARD_DIR = WEB_DIR / "dist"
 MAX_FRAME_BYTES = 384 * 1024
 MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_LARGE_FILE_BYTES = 500 * 1024 * 1024
+MAX_SPOOL_BYTES = 2 * 1024 * 1024 * 1024
+CHUNK_BYTES = MAX_FILE_BYTES
+TRANSFER_IDLE_SECONDS = 180
 MAX_SESSIONS = 16
 PAIRING_SECONDS = 120
 FRAME_FRESH_SECONDS = 5
@@ -27,6 +37,15 @@ TASK_CAPABILITIES = {
     "tap": "control", "swipe": "control", "program-status": "termux",
     "program-start": "termux", "program-stop": "termux", "save-file": "files",
 }
+PENDING_STATES = {"uploading", "queued", "working"}
+
+
+@dataclass
+class Transfer:
+    stream: BinaryIO
+    size: int
+    received: int = 0
+    delivered: int = 0
 
 
 @dataclass
@@ -38,9 +57,21 @@ class Task:
     state: str = "queued"
     result: str = ""
     file: bytes = b""
+    transfer: Transfer | None = None
 
     def summary(self):
-        return {"id": self.id, "kind": self.kind, "status": self.state, "result": self.result}
+        data = {"id": self.id, "kind": self.kind, "status": self.state, "result": self.result}
+        if self.transfer:
+            data["transfer"] = {
+                "size": self.transfer.size, "received": self.transfer.received,
+                "delivered": self.transfer.delivered,
+            }
+        return data
+
+    def release(self):
+        self.file = b""
+        if self.transfer:
+            self.transfer.stream.close()
 
 
 @dataclass
@@ -74,8 +105,15 @@ def app_for(viewer_key):
         now = time.monotonic()
         for session, share in tuple(shares.items()):
             if now - share.last_seen > SESSION_IDLE_SECONDS:
-                del shares[session]
+                remove_share(session)
+            else:
+                current_task(share)
         return shares
+
+    def remove_share(session):
+        share = shares.pop(session, None)
+        if share and share.task:
+            share.task.release()
 
     def live_pairings():
         now = time.monotonic()
@@ -96,16 +134,20 @@ def app_for(viewer_key):
 
     def current_task(current):
         task = current.task
-        if task and task.state in ("queued", "working") and time.monotonic() >= task.deadline:
-            task.state, task.result, task.file = "failed", "timeout", b""
+        if task and task.state in PENDING_STATES and time.monotonic() >= task.deadline:
+            task.state, task.result = "failed", "timeout"
+            task.release()
         return task
 
-    def put_task(current, kind, payload, filename_contents=b""):
+    def require_available(current, kind):
         if not current.capabilities.get(TASK_CAPABILITIES[kind]):
             raise web.HTTPForbidden(text="Not approved on Android.")
         task = current_task(current)
-        if task and task.state in ("queued", "working"):
+        if task and task.state in PENDING_STATES:
             raise web.HTTPConflict(text="A request is already in progress.")
+
+    def put_task(current, kind, payload, filename_contents=b""):
+        require_available(current, kind)
         task = Task(secrets.token_urlsafe(12), kind, payload, time.monotonic() + TASK_SECONDS,
                     file=filename_contents)
         current.task = task
@@ -163,6 +205,8 @@ def app_for(viewer_key):
             share.capabilities = {
                 cap: caps.get(cap) is True for cap in ("control", "termux", "files")
             }
+            if caps.get("largeFiles") is True:
+                share.capabilities["largeFiles"] = True
         shares[share.id] = share
         return web.json_response({"token": share.token})
 
@@ -207,14 +251,23 @@ def app_for(viewer_key):
         payload.update(dimensions)
         return put_task(current, kind, payload)
 
+    def file_name(value):
+        if not isinstance(value, str):
+            raise web.HTTPBadRequest(text="Invalid file name.")
+        name = value.strip()
+        try:
+            length = len(name.encode())
+        except UnicodeError as error:
+            raise web.HTTPBadRequest(text="Invalid file name.") from error
+        if (not name or name in (".", "..") or length > 150
+                or any(char in '/\\:*?"<>|' or ord(char) < 32 or ord(char) == 127 for char in name)):
+            raise web.HTTPBadRequest(text="Invalid file name.")
+        return name
+
     async def viewer_file(request):
         current = viewer_share(request)
-        if not current.capabilities.get("files"):
-            raise web.HTTPForbidden()
-        name = request.query.get("name", "").strip()
-        if (not name or name in (".", "..") or len(name.encode()) > 150
-            or any(char in '/\\:*?"<>|' or ord(char) < 32 or ord(char) == 127 for char in name)):
-            raise web.HTTPBadRequest(text="Invalid file name.")
+        require_available(current, "save-file")
+        name = file_name(request.query.get("name"))
         data = await request.read()
         if viewer_share(request) is not current:
             raise web.HTTPConflict()
@@ -223,6 +276,106 @@ def app_for(viewer_key):
         if len(data) > MAX_FILE_BYTES:
             raise web.HTTPRequestEntityTooLarge(max_size=MAX_FILE_BYTES, actual_size=len(data))
         return put_task(current, "save-file", {"name": name, "size": len(data)}, data)
+
+    async def begin_upload(request):
+        current = viewer_share(request)
+        if not current.capabilities.get("files") or not current.capabilities.get("largeFiles"):
+            raise web.HTTPForbidden(text="Update hotdog. on Android to receive large files.")
+        data = await json_object(request, 2048)
+        if viewer_share(request) is not current:
+            raise web.HTTPConflict()
+        upload_id = data.get("id")
+        if not isinstance(upload_id, str) or not re.fullmatch(r"[a-f0-9]{32}", upload_id):
+            raise web.HTTPBadRequest(text="Invalid upload ID.")
+        name, size = file_name(data.get("name")), data.get("size")
+        if type(size) is not int or size < 1:
+            raise web.HTTPBadRequest(text="Invalid file size.")
+        if size > MAX_LARGE_FILE_BYTES:
+            raise web.HTTPRequestEntityTooLarge(max_size=MAX_LARGE_FILE_BYTES, actual_size=size)
+        previous = current_task(current)
+        if previous and previous.id == upload_id and previous.transfer:
+            if previous.payload["name"] != name or previous.transfer.size != size:
+                raise web.HTTPConflict()
+            return web.json_response(previous.summary(), status=202)
+        require_available(current, "save-file")
+        transfers = [share.task.transfer for share in live_shares().values()
+                     if share.task and share.task.transfer and not share.task.transfer.stream.closed]
+        reserved = sum(transfer.size for transfer in transfers)
+        unfilled = sum(transfer.size - transfer.received for transfer in transfers)
+        try:
+            if reserved + size > MAX_SPOOL_BYTES or unfilled + size > shutil.disk_usage(tempfile.gettempdir()).free:
+                raise web.HTTPInsufficientStorage(text="Relay file storage is full.")
+            stream = tempfile.TemporaryFile(buffering=0)
+        except OSError as error:
+            raise web.HTTPInsufficientStorage() from error
+        task = Task(upload_id, "save-file", {"name": name, "size": size, "chunkSize": CHUNK_BYTES},
+                    time.monotonic() + TRANSFER_IDLE_SECONDS, state="uploading", transfer=Transfer(stream, size))
+        current.task = task
+        return web.json_response(task.summary(), status=202)
+
+    def transfer_offset(request, size):
+        raw = request.query.get("offset", "")
+        if not re.fullmatch(r"[0-9]{1,9}", raw):
+            raise web.HTTPBadRequest(text="Missing or invalid file offset.")
+        offset = int(raw)
+        if offset >= size or offset % CHUNK_BYTES:
+            raise web.HTTPBadRequest(text="Invalid file offset.")
+        return offset
+
+    def get_upload(current, request):
+        task = current_task(current)
+        if not task or task.id != request.query.get("id") or not task.transfer:
+            raise web.HTTPNotFound()
+        return task
+
+    async def upload_chunk(request):
+        authorize(request, viewer_key)
+        session = request.query.get("session")
+        current = live_shares().get(session)
+        if current is None:
+            raise web.HTTPConflict()
+        task = get_upload(current, request)
+        transfer = task.transfer
+        offset = transfer_offset(request, transfer.size)
+        length = min(CHUNK_BYTES, transfer.size - offset)
+        data = await request.read()
+        if len(data) != length:
+            raise web.HTTPBadRequest(text="Incorrect chunk length.")
+        if live_shares().get(session) is not current or get_upload(current, request) is not task:
+            raise web.HTTPConflict()
+        if task.state == "failed" or offset > transfer.received:
+            raise web.HTTPConflict(text="Upload failed or expected a different chunk.")
+        if task.state == "done":
+            return web.json_response(task.summary())
+        try:
+            transfer.stream.seek(offset)
+            if offset < transfer.received:
+                if transfer.stream.read(length) != data:
+                    raise web.HTTPConflict(text="A different chunk was already stored.")
+            elif transfer.stream.write(data) != length:
+                raise OSError("Incomplete relay write")
+        except OSError as error:
+            task.state, task.result = "failed", "relay_storage_failed"
+            task.release()
+            raise web.HTTPInsufficientStorage() from error
+        if offset == transfer.received:
+            transfer.received += length
+            if transfer.received == transfer.size:
+                task.state = "queued"
+        task.deadline = time.monotonic() + TRANSFER_IDLE_SECONDS
+        return web.json_response(task.summary())
+
+    async def cancel_upload(request):
+        authorize(request, viewer_key)
+        current = live_shares().get(request.query.get("session"))
+        if current:
+            task = get_upload(current, request)
+            if task.state == "uploading":
+                task.state, task.result = "failed", "cancelled"
+                task.release()
+            elif task.state != "failed":
+                raise web.HTTPConflict(text="Android is already receiving the file.")
+        return web.Response(status=204)
 
     async def device_task(request):
         current = device_share(request)
@@ -237,6 +390,17 @@ def app_for(viewer_key):
         task = current_task(current)
         if not task or task.id != request.query.get("id") or task.kind != "save-file" or task.state != "working":
             raise web.HTTPNotFound()
+        if task.transfer:
+            transfer = task.transfer
+            offset = transfer_offset(request, transfer.size)
+            if offset > transfer.delivered:
+                raise web.HTTPConflict(text="Request the preceding chunk first.")
+            transfer.stream.seek(offset)
+            chunk = transfer.stream.read(min(CHUNK_BYTES, transfer.size - offset))
+            transfer.delivered = max(transfer.delivered, offset + len(chunk))
+            task.deadline = time.monotonic() + TRANSFER_IDLE_SECONDS
+            digest = base64.b64encode(hashlib.sha256(chunk).digest()).decode("ascii")
+            return web.Response(body=chunk, content_type="application/octet-stream", headers={"X-Chunk-SHA256": digest})
         return web.Response(body=task.file, content_type="application/octet-stream")
 
     async def device_result(request):
@@ -252,13 +416,17 @@ def app_for(viewer_key):
         program = data.get("program")
         if isinstance(program, str) and program in PROGRAM_STATES:
             current.program = program
-        task.state = "done" if data.get("ok") is True else "failed"
-        task.result, task.file = result, b""
+        succeeded = data.get("ok") is True
+        if succeeded and task.transfer and task.transfer.delivered != task.transfer.size:
+            raise web.HTTPConflict(text="Android has not received the entire file.")
+        task.state = "done" if succeeded else "failed"
+        task.result = result
+        task.release()
         return web.Response(status=204)
 
     async def stop_device(request):
         current = device_share(request)
-        del shares[current.id]
+        remove_share(current.id)
         return web.Response(status=204)
 
     def describe_share(current):
@@ -304,7 +472,7 @@ def app_for(viewer_key):
             if session is None and len(live_pairings()) == 1:
                 pairings.clear()
         if session is not None:
-            active.pop(session, None)
+            remove_share(session)
         return web.Response(status=204)
 
     @web.middleware
@@ -346,7 +514,24 @@ def app_for(viewer_key):
             "Content-Disposition": 'attachment; filename="hotdog.apk"',
         })
 
+    async def clean_expired(_app):
+        async def reap():
+            while True:
+                await asyncio.sleep(15)
+                live_pairings()
+                live_shares()
+
+        sweeper = asyncio.create_task(reap())
+        try:
+            yield
+        finally:
+            sweeper.cancel()
+            await asyncio.gather(sweeper, return_exceptions=True)
+            for session in tuple(shares):
+                remove_share(session)
+
     app = web.Application(client_max_size=MAX_FILE_BYTES + 1, middlewares=[security_headers])
+    app.cleanup_ctx.append(clean_expired)
     app.add_routes([
         web.get("/", dashboard),
         web.get("/live.html", old_dashboard),
@@ -360,6 +545,9 @@ def app_for(viewer_key):
         web.get("/api/frame", get_frame),
         web.post("/api/task", viewer_task),
         web.post("/api/file", viewer_file),
+        web.post("/api/upload", begin_upload),
+        web.put("/api/upload", upload_chunk),
+        web.delete("/api/upload", cancel_upload),
         web.delete("/api/session", stop_viewer),
         web.post("/api/device/pair", pair),
         web.post("/api/device/frame", upload_frame),

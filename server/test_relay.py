@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import io
 import unittest
 from unittest.mock import patch
 
@@ -34,8 +37,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         _, device = await self.pair(capabilities)
         sent = await self.client.post("/api/device/frame", headers=device, data=JPEG)
         self.assertEqual(sent.status, 204)
-        response = await self.client.get("/api/session", headers=VIEWER)
-        return device, await response.json()
+        response = await self.client.get("/api/sessions", headers=VIEWER)
+        return device, (await response.json())["sessions"][-1]
 
     @staticmethod
     def get_headers(device):
@@ -234,6 +237,66 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await kept.read(), contents)
         response = await self.client.get("/api/sessions", headers=VIEWER)
         self.assertEqual([entry["session"] for entry in (await response.json())["sessions"]], [b["session"]])
+
+    async def test_chunked_upload_retries_and_verifies_device_delivery(self):
+        device, share = await self.sharing({"files": True, "largeFiles": True})
+        upload = {"id": "a" * 32, "name": "test.bin", "size": 13}
+        session = {"session": share["session"]}
+        address = {**session, "id": upload["id"]}
+        with patch.object(relay, "CHUNK_BYTES", 8):
+            for _ in range(2):
+                begun = await self.client.post("/api/upload", params=session, headers=VIEWER, json=upload)
+                self.assertEqual(begun.status, 202)
+                self.assertEqual((await begun.json())["transfer"]["received"], 0)
+            response = await self.client.get("/api/device/task", headers=device)
+            self.assertEqual(response.status, 204)
+
+            async def put(offset, data):
+                return await self.client.put("/api/upload", params={**address, "offset": str(offset)},
+                                             headers=VIEWER, data=data)
+
+            self.assertEqual((await put(8, b"12345")).status, 409)
+            self.assertEqual((await put(0, b"short")).status, 400)
+            self.assertEqual((await put(0, b"abcdefgh")).status, 200)
+            self.assertEqual((await put(0, b"abcdefgh")).status, 200)
+            self.assertEqual((await put(0, b"ABCDEFGH")).status, 409)
+            completed = await put(8, b"12345")
+            self.assertEqual((await completed.json())["status"], "queued")
+            response = await self.client.get("/api/device/task", headers=device)
+            task = await response.json()
+            self.assertEqual((task["id"], task["chunkSize"]), (upload["id"], 8))
+            result = {"id": task["id"], "ok": True, "result": "test.bin"}
+            premature = await self.client.post("/api/device/result", headers=self.get_headers(device), json=result)
+            self.assertEqual(premature.status, 409)
+            for offset, data in ((0, b"abcdefgh"), (0, b"abcdefgh"), (8, b"12345")):
+                response = await self.client.get("/api/device/file", headers=device,
+                                                 params={"id": task["id"], "offset": str(offset)})
+                self.assertEqual(await response.read(), data)
+                expected = base64.b64encode(hashlib.sha256(data).digest()).decode()
+                self.assertEqual(response.headers["X-Chunk-SHA256"], expected)
+            saved = await self.client.post("/api/device/result", headers=self.get_headers(device), json=result)
+            self.assertEqual(saved.status, 204)
+            retry = await put(8, b"12345")
+            self.assertEqual((await retry.json())["status"], "done")
+
+    async def test_upload_size_permission_and_cleanup(self):
+        _, legacy = await self.sharing({"files": True})
+        device, modern = await self.sharing({"files": True, "largeFiles": True})
+        data = {"id": "b" * 32, "name": "file.bin", "size": relay.MAX_LARGE_FILE_BYTES}
+        response = await self.client.post("/api/upload", headers=VIEWER, params={"session": legacy["session"]}, json=data)
+        self.assertEqual(response.status, 403)
+        session = {"session": modern["session"]}
+        response = await self.client.post("/api/upload", headers=VIEWER, params=session,
+                                          json={**data, "size": relay.MAX_LARGE_FILE_BYTES + 1})
+        self.assertEqual(response.status, 413)
+        spool = io.BytesIO()
+        with patch.object(relay.tempfile, "TemporaryFile", return_value=spool):
+            response = await self.client.post("/api/upload", headers=VIEWER, params=session, json=data)
+            self.assertEqual(response.status, 202)
+            cancelled = await self.client.delete("/api/upload", headers=VIEWER, params={**session, "id": data["id"]})
+            self.assertEqual(cancelled.status, 204)
+            self.assertTrue(spool.closed)
+        self.assertEqual((await self.client.get("/api/device/task", headers=device)).status, 204)
 
 
 if __name__ == "__main__":
