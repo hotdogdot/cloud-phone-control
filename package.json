@@ -1,0 +1,21 @@
+{
+  "name": "hotdog-cloud-phone-control",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsx web/hotdog/build.tsx",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "~5.9.3"
+  }
+}

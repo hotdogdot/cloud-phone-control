@@ -176,6 +176,65 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         gone = await self.client.get("/api/device/task", headers=device)
         self.assertEqual(gone.status, 401)
 
+    async def test_multiple_pairing_codes_can_be_used_independently(self):
+        unauthenticated = await self.client.get("/api/sessions")
+        self.assertEqual(unauthenticated.status, 401)
+        pending = []
+        for _ in range(3):
+            response = await self.client.post("/api/pairing", headers=VIEWER)
+            self.assertEqual(response.status, 200)
+            pending.append(await response.json())
+        cancelled = await self.client.delete("/api/pairing", headers=VIEWER, json={"code": pending[1]["code"]})
+        self.assertEqual(cancelled.status, 204)
+        for index, code in enumerate(pending):
+            response = await self.client.post("/api/device/pair", json={"name": f"Phone {index}", "code": code["code"]})
+            self.assertEqual(response.status, 401 if index == 1 else 200)
+        response = await self.client.get("/api/sessions", headers=VIEWER)
+        sessions = (await response.json())["sessions"]
+        self.assertEqual([entry["name"] for entry in sessions], ["Phone 0", "Phone 2"])
+        self.assertEqual([entry["pairing"] for entry in sessions], [pending[0]["id"], pending[2]["id"]])
+        response = await self.client.delete("/api/session", headers=VIEWER)
+        self.assertEqual(response.status, 409)
+
+    async def test_frames_files_commands_and_stop_are_scoped_to_each_device(self):
+        first, a = await self.sharing({"termux": True, "files": True})
+        _, second = await self.pair({"files": True})
+        jpeg2 = b"\xff\xd8another screen\xff\xd9"
+        response = await self.client.post("/api/device/frame", headers=second, data=jpeg2)
+        self.assertEqual(response.status, 204)
+        response = await self.client.get("/api/sessions", headers=VIEWER)
+        _, b = (await response.json())["sessions"]
+
+        for entry, jpeg in ((a, JPEG), (b, jpeg2)):
+            response = await self.client.get("/api/frame", params={"session": entry["session"]}, headers=VIEWER)
+            self.assertEqual(await response.read(), jpeg)
+
+        command = await self.client.post("/api/task", params={"session": a["session"]}, headers=VIEWER,
+                                         json={"kind": "program-start"})
+        self.assertEqual(command.status, 202)
+        contents = b"only for second device"
+        upload = await self.client.post("/api/file", params={"session": b["session"], "name": "b.txt"},
+                                        headers=VIEWER, data=contents)
+        self.assertEqual(upload.status, 202)
+        first_task = await self.client.get("/api/device/task", headers=first)
+        second_task = await self.client.get("/api/device/task", headers=second)
+        self.assertEqual((await first_task.json())["id"], (await command.json())["id"])
+        file_id = (await second_task.json())["id"]
+        self.assertEqual(file_id, (await upload.json())["id"])
+        blocked = await self.client.get("/api/device/file", params={"id": file_id}, headers=first)
+        self.assertEqual(blocked.status, 404)
+        received = await self.client.get("/api/device/file", params={"id": file_id}, headers=second)
+        self.assertEqual(await received.read(), contents)
+
+        stopped = await self.client.delete("/api/session", params={"session": a["session"]}, headers=VIEWER)
+        self.assertEqual(stopped.status, 204)
+        revoked = await self.client.get("/api/device/task", headers=first)
+        self.assertEqual(revoked.status, 401)
+        kept = await self.client.get("/api/device/file", params={"id": file_id}, headers=second)
+        self.assertEqual(await kept.read(), contents)
+        response = await self.client.get("/api/sessions", headers=VIEWER)
+        self.assertEqual([entry["session"] for entry in (await response.json())["sessions"]], [b["session"]])
+
 
 if __name__ == "__main__":
     unittest.main()

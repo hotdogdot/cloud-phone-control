@@ -1,7 +1,9 @@
-"""Single-device development relay for consent-based Android screen sharing."""
+"""Relay for consent-based Android screen sharing and device commands."""
 
 import argparse
 import ipaddress
+import os
+import re
 import secrets
 import ssl
 import time
@@ -12,8 +14,10 @@ from aiohttp import web
 
 
 WEB_DIR = Path(__file__).resolve().parents[1] / "web" / "hotdog"
+DASHBOARD_DIR = WEB_DIR / "dist"
 MAX_FRAME_BYTES = 384 * 1024
 MAX_FILE_BYTES = 4 * 1024 * 1024
+MAX_SESSIONS = 16
 PAIRING_SECONDS = 120
 FRAME_FRESH_SECONDS = 5
 SESSION_IDLE_SECONDS = 30
@@ -45,6 +49,7 @@ class Share:
     last_seen: float
     id: str
     token: str
+    pairing_id: str
     sequence: int = 0
     jpeg: bytes = b""
     capabilities: dict = field(default_factory=dict)
@@ -53,8 +58,8 @@ class Share:
 
 
 def app_for(viewer_key):
-    pairing = None
-    share = None
+    pairings: dict[str, tuple[str, float]] = {}
+    shares: dict[str, Share] = {}
 
     def has_secret(supplied, expected):
         return isinstance(supplied, str) and secrets.compare_digest(
@@ -65,18 +70,26 @@ def app_for(viewer_key):
         if not has_secret(request.headers.get("Authorization"), "Bearer " + key):
             raise web.HTTPUnauthorized()
 
-    def get_share():
-        nonlocal share
-        if share and time.monotonic() - share.last_seen > SESSION_IDLE_SECONDS:
-            share = None
-        return share
+    def live_shares():
+        now = time.monotonic()
+        for session, share in tuple(shares.items()):
+            if now - share.last_seen > SESSION_IDLE_SECONDS:
+                del shares[session]
+        return shares
+
+    def live_pairings():
+        now = time.monotonic()
+        for code, (_, deadline) in tuple(pairings.items()):
+            if now >= deadline:
+                del pairings[code]
+        return pairings
 
     def device_share(request):
-        current = get_share()
-        if current is None:
-            raise web.HTTPUnauthorized()
-        authorize(request, current.token)
-        return current
+        supplied = request.headers.get("Authorization")
+        for current in live_shares().values():
+            if has_secret(supplied, "Bearer " + current.token):
+                return current
+        raise web.HTTPUnauthorized()
 
     def is_fresh(current):
         return bool(current.jpeg) and time.monotonic() - current.last_seen <= FRAME_FRESH_SECONDS
@@ -100,8 +113,8 @@ def app_for(viewer_key):
 
     def viewer_share(request):
         authorize(request, viewer_key)
-        current = get_share()
-        if current is None or current.id != request.query.get("session") or not is_fresh(current):
+        current = live_shares().get(request.query.get("session"))
+        if current is None or not is_fresh(current):
             raise web.HTTPConflict(text="No active screen session.")
         return current
 
@@ -118,31 +131,39 @@ def app_for(viewer_key):
         return data
 
     async def new_code(request):
-        nonlocal pairing
         authorize(request, viewer_key)
-        if get_share() is not None:
-            raise web.HTTPConflict(text="End the current session first.")
+        if len(live_shares()) + len(live_pairings()) >= MAX_SESSIONS:
+            raise web.HTTPConflict(text="All session slots are in use.")
         code = secrets.token_urlsafe(9)
-        pairing = code, time.monotonic() + PAIRING_SECONDS
-        return web.json_response({"code": code, "expires_in": PAIRING_SECONDS})
+        pairing_id = secrets.token_urlsafe(12)
+        pairings[code] = pairing_id, time.monotonic() + PAIRING_SECONDS
+        return web.json_response({"id": pairing_id, "code": code, "expires_in": PAIRING_SECONDS})
+
+    async def cancel_code(request):
+        authorize(request, viewer_key)
+        data = await json_object(request, 2048)
+        code = data.get("code")
+        if not isinstance(code, str):
+            raise web.HTTPBadRequest()
+        live_pairings().pop(code, None)
+        return web.Response(status=204)
 
     async def pair(request):
-        nonlocal pairing, share
         data = await json_object(request, 2048)
         name = data.get("name")
         if not isinstance(name, str) or not name.strip() or len(name) > 60:
             raise web.HTTPBadRequest(text="Expected a device name of 1–60 characters.")
-        if not pairing or time.monotonic() >= pairing[1] or not has_secret(data.get("code"), pairing[0]):
+        code = data.get("code")
+        if not isinstance(code, str) or code not in live_pairings():
             raise web.HTTPUnauthorized(text="Pairing code is invalid or expired.")
-        if get_share() is not None:
-            raise web.HTTPConflict()
-        pairing = None
-        share = Share(name.strip(), time.monotonic(), secrets.token_urlsafe(12), secrets.token_urlsafe(32))
+        pairing_id, _ = pairings.pop(code)
+        share = Share(name.strip(), time.monotonic(), secrets.token_urlsafe(12), secrets.token_urlsafe(32), pairing_id)
         caps = data.get("capabilities")
         if isinstance(caps, dict):
             share.capabilities = {
                 cap: caps.get(cap) is True for cap in ("control", "termux", "files")
             }
+        shares[share.id] = share
         return web.json_response({"token": share.token})
 
     async def upload_frame(request):
@@ -236,39 +257,54 @@ def app_for(viewer_key):
         return web.Response(status=204)
 
     async def stop_device(request):
-        nonlocal share
-        device_share(request)
-        share = None
+        current = device_share(request)
+        del shares[current.id]
         return web.Response(status=204)
 
-    async def status(request):
-        authorize(request, viewer_key)
-        current = get_share()
-        if current is None:
-            return web.json_response({"status": "waiting"})
+    def describe_share(current):
         fresh = is_fresh(current)
         phase = "sharing" if fresh else "stale" if current.jpeg else "connected"
         task = current_task(current)
-        return web.json_response({
-            "status": phase, "session": current.id, "name": current.name,
+        return {
+            "status": phase, "session": current.id, "name": current.name, "pairing": current.pairing_id,
             "sequence": current.sequence if fresh else 0,
             "capabilities": current.capabilities, "program": current.program if fresh else "unknown",
             "task": task.summary() if task else None,
-        })
+        }
+
+    async def list_sessions(request):
+        authorize(request, viewer_key)
+        return web.json_response({"sessions": [describe_share(current) for current in live_shares().values()]})
+
+    async def status(request):
+        authorize(request, viewer_key)
+        active = live_shares()
+        session = request.query.get("session")
+        current = next(iter(active.values()), None) if session is None else active.get(session)
+        return web.json_response(describe_share(current) if current else {"status": "waiting"})
 
     async def get_frame(request):
         authorize(request, viewer_key)
-        current = get_share()
-        if current is None or current.id != request.query.get("session") or not is_fresh(current):
+        current = live_shares().get(request.query.get("session"))
+        if current is None or not is_fresh(current):
             return web.Response(status=204)
         return web.Response(body=current.jpeg, content_type="image/jpeg", headers={
             "X-Frame-Sequence": str(current.sequence),
         })
 
     async def stop_viewer(request):
-        nonlocal share, pairing
         authorize(request, viewer_key)
-        share = pairing = None
+        active = live_shares()
+        session = request.query.get("session")
+        if session is None:
+            # The original viewer can end a single share, with no ambiguity.
+            if len(active) > 1:
+                raise web.HTTPConflict(text="Select the session to stop.")
+            session = next(iter(active), None)
+            if session is None and len(live_pairings()) == 1:
+                pairings.clear()
+        if session is not None:
+            active.pop(session, None)
         return web.Response(status=204)
 
     @web.middleware
@@ -289,19 +325,37 @@ def app_for(viewer_key):
         response.headers.update(headers)
         return response
 
-    def asset(filename):
-        async def handler(_request):
-            return web.FileResponse(WEB_DIR / filename)
-        return handler
+    async def dashboard(_request):
+        page = DASHBOARD_DIR / "index.html"
+        if not page.is_file():
+            raise web.HTTPServiceUnavailable(text="Run npm ci and npm run build to build the dashboard.")
+        return web.FileResponse(page)
+
+    async def old_dashboard(_request):
+        raise web.HTTPPermanentRedirect("/")
+
+    async def dashboard_asset(request):
+        return web.FileResponse(DASHBOARD_DIR / "assets" / request.match_info["name"])
+
+    async def favicon(_request):
+        return web.FileResponse(DASHBOARD_DIR / "favicon.svg")
+
+    async def download_apk(_request):
+        return web.FileResponse(WEB_DIR / "downloads" / "hotdog.apk", headers={
+            "Content-Type": "application/vnd.android.package-archive",
+            "Content-Disposition": 'attachment; filename="hotdog.apk"',
+        })
 
     app = web.Application(client_max_size=MAX_FILE_BYTES + 1, middlewares=[security_headers])
     app.add_routes([
-        web.get("/", asset("live.html")),
-        web.get("/live.js", asset("live.js")),
-        web.get("/live.css", asset("live.css")),
-        web.get("/styles.css", asset("styles.css")),
-        web.get("/downloads/hotdog.apk", asset("downloads/hotdog.apk")),
+        web.get("/", dashboard),
+        web.get("/live.html", old_dashboard),
+        web.get("/favicon.svg", favicon),
+        web.get(r"/assets/{name:dashboard-[A-Z0-9]+\.(?:js|css)}", dashboard_asset),
+        web.get("/downloads/hotdog.apk", download_apk),
         web.post("/api/pairing", new_code),
+        web.delete("/api/pairing", cancel_code),
+        web.get("/api/sessions", list_sessions),
         web.get("/api/session", status),
         web.get("/api/frame", get_frame),
         web.post("/api/task", viewer_task),
@@ -330,7 +384,9 @@ def main():
     if args.cert:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(args.cert, args.key)
-    key = secrets.token_urlsafe(32)
+    key = os.environ.get("HOTDOG_VIEWER_KEY") or secrets.token_urlsafe(32)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", key):
+        parser.error("HOTDOG_VIEWER_KEY must be a strong URL-safe token (43–128 characters).")
     print(f"Viewer key (valid until the relay restarts): {key}", flush=True)
     web.run_app(app_for(key), host=str(args.host), port=args.port, ssl_context=context, access_log=None)
 

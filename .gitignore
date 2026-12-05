@@ -2,6 +2,8 @@ __pycache__/
 *.py[cod]
 .venv/
 .vercel/
+/node_modules/
+/web/hotdog/dist/
 .env
 .env.*
 *.pem

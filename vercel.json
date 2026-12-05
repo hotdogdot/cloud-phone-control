@@ -1,9 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "outputDirectory": "web/hotdog",
+  "buildCommand": "npm run build",
+  "outputDirectory": "web/hotdog/dist",
+  "redirects": [
+    { "source": "/live.html", "destination": "/", "permanent": true }
+  ],
   "rewrites": [
     { "source": "/api/pairing", "destination": "/api/relay?route=pairing" },
+    { "source": "/api/sessions", "destination": "/api/relay?route=sessions" },
     { "source": "/api/session", "destination": "/api/relay?route=session" },
     { "source": "/api/frame", "destination": "/api/relay?route=frame" },
     { "source": "/api/task", "destination": "/api/relay?route=task" },
@@ -24,7 +29,7 @@
       ]
     },
     {
-      "source": "/live.html",
+      "source": "/",
       "headers": [
         { "key": "Content-Security-Policy", "value": "default-src 'self'; img-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'" },
         { "key": "Referrer-Policy", "value": "no-referrer" },

@@ -1,6 +1,7 @@
 const routes = new Map([
-  ["pairing", { path: "/api/pairing", methods: ["POST"] }],
-  ["session", { path: "/api/session", methods: ["GET", "DELETE"] }],
+  ["pairing", { path: "/api/pairing", methods: ["POST", "DELETE"], limit: 2048 }],
+  ["sessions", { path: "/api/sessions", methods: ["GET"] }],
+  ["session", { path: "/api/session", methods: ["GET", "DELETE"], query: ["session"] }],
   ["frame", { path: "/api/frame", methods: ["GET"], query: ["session"] }],
   ["task", { path: "/api/task", methods: ["POST"], limit: 2048, query: ["session"] }],
   ["file", { path: "/api/file", methods: ["POST"], limit: 4 * 1024 * 1024, query: ["session", "name"] }],
